@@ -2,7 +2,7 @@
 
 ## Current
 
-- No active tracked work
+- Next release should be **v1.0** — workflows now depend on trunc, so the version should reflect stability
 
 ## Completed
 
