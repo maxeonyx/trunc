@@ -2,11 +2,6 @@ use regex::Regex;
 use std::collections::VecDeque;
 use std::io::{self, BufRead, Write};
 
-#[cfg(unix)]
-use std::mem;
-#[cfg(unix)]
-use std::sync::atomic::{AtomicUsize, Ordering};
-
 #[derive(Clone, Debug)]
 pub struct Config {
     pub first: usize,
@@ -51,36 +46,41 @@ impl InterruptSignal {
             Self::SigTerm => 143,
         }
     }
-
-    #[cfg(unix)]
-    fn from_raw(signal: usize) -> Option<Self> {
-        match signal as i32 {
-            libc::SIGINT => Some(Self::SigInt),
-            libc::SIGTERM => Some(Self::SigTerm),
-            _ => None,
-        }
-    }
 }
 
 pub fn run<R: BufRead, W: Write>(
+    reader: R,
+    writer: W,
+    config: Config,
+) -> Result<RunOutcome, RunError> {
+    run_interruptible(reader, writer, config, || None)
+}
+
+/// Like [`run`], but finishes early once `interrupted` returns a signal.
+///
+/// It is asked after each read, so whoever catches the signal must also end a blocked read.
+pub fn run_interruptible<R: BufRead, W: Write>(
     mut reader: R,
     writer: W,
     config: Config,
+    interrupted: impl Fn() -> Option<InterruptSignal>,
 ) -> Result<RunOutcome, RunError> {
     let mut truncator = Truncator::new(config).map_err(RunError::InvalidPattern)?;
     let mut output = Output::new(writer);
     let mut line_buffer = Vec::new();
 
-    #[cfg(unix)]
-    let _pending_interrupt_guard = PendingInterruptGuard::install();
-
     loop {
-        let line =
-            match read_lossy_line(&mut reader, &mut line_buffer, &mut truncator, &mut output)? {
-                ReadLine::Line(line) => line,
-                ReadLine::Eof => break,
-                ReadLine::Retry => continue,
-            };
+        let line = match read_lossy_line(
+            &mut reader,
+            &mut line_buffer,
+            &mut truncator,
+            &mut output,
+            &interrupted,
+        )? {
+            ReadLine::Line(line) => line,
+            ReadLine::Eof => break,
+            ReadLine::Retry => continue,
+        };
 
         match truncator.process_line(&line, &mut output) {
             Ok(()) => {}
@@ -90,12 +90,12 @@ pub fn run<R: BufRead, W: Write>(
             Err(error) => return Err(RunError::Write(error)),
         }
 
-        if let Some(result) = finish_if_interrupted(&mut truncator, &mut output) {
+        if let Some(result) = finish_if_interrupted(&mut truncator, &mut output, &interrupted) {
             return result;
         }
     }
 
-    if let Some(result) = finish_if_interrupted(&mut truncator, &mut output) {
+    if let Some(result) = finish_if_interrupted(&mut truncator, &mut output, &interrupted) {
         return result;
     }
 
@@ -113,13 +113,14 @@ fn read_lossy_line<R: BufRead, W: Write>(
     line_buffer: &mut Vec<u8>,
     truncator: &mut Truncator,
     output: &mut Output<W>,
+    interrupted: &impl Fn() -> Option<InterruptSignal>,
 ) -> Result<ReadLine, RunError> {
     line_buffer.clear();
 
     let bytes_read = match reader.read_until(b'\n', line_buffer) {
         Ok(bytes_read) => bytes_read,
         Err(error) => {
-            if let Some(result) = finish_if_interrupted(truncator, output) {
+            if let Some(result) = finish_if_interrupted(truncator, output, interrupted) {
                 return result.map(|_| ReadLine::Eof);
             }
 
@@ -144,8 +145,9 @@ fn read_lossy_line<R: BufRead, W: Write>(
 fn finish_if_interrupted<W: Write>(
     truncator: &mut Truncator,
     output: &mut Output<W>,
+    interrupted: &impl Fn() -> Option<InterruptSignal>,
 ) -> Option<Result<RunOutcome, RunError>> {
-    pending_interrupt_signal()
+    interrupted()
         .map(|signal| finish_with_reason(truncator, output, FinishReason::Interrupted(signal)))
 }
 
@@ -187,16 +189,6 @@ fn interrupted_marker(
     } else {
         format!("[... {} lines truncated, interrupted ...]", lines_truncated)
     }
-}
-
-#[cfg(unix)]
-fn pending_interrupt_signal() -> Option<InterruptSignal> {
-    INTERRUPT_STATE.load()
-}
-
-#[cfg(not(unix))]
-fn pending_interrupt_signal() -> Option<InterruptSignal> {
-    None
 }
 
 struct Output<W> {
@@ -773,85 +765,4 @@ fn truncate_line(line: &str, width: usize) -> String {
     let first: String = line.chars().take(width).collect();
     let last: String = line.chars().skip(char_count - width).collect();
     format!("{}{}{}", first, marker, last)
-}
-
-#[cfg(unix)]
-static INTERRUPT_STATE: InterruptState = InterruptState::new();
-
-#[cfg(unix)]
-struct InterruptState {
-    pending_signal: AtomicUsize,
-}
-
-#[cfg(unix)]
-impl InterruptState {
-    const fn new() -> Self {
-        Self {
-            pending_signal: AtomicUsize::new(0),
-        }
-    }
-
-    fn install(&self) -> PendingInterruptGuard {
-        self.pending_signal.store(0, Ordering::SeqCst);
-
-        install_interrupt_handler(libc::SIGINT);
-        install_interrupt_handler(libc::SIGTERM);
-
-        PendingInterruptGuard { active: true }
-    }
-
-    fn load(&self) -> Option<InterruptSignal> {
-        InterruptSignal::from_raw(self.pending_signal.load(Ordering::SeqCst))
-    }
-
-    fn restore(&self) {
-        self.pending_signal.store(0, Ordering::SeqCst);
-    }
-}
-
-#[cfg(unix)]
-fn install_interrupt_handler(signal: i32) {
-    let mut action: libc::sigaction = unsafe { mem::zeroed() };
-    action.sa_flags = 0;
-    action.sa_sigaction = record_interrupt_signal as *const () as usize;
-
-    unsafe {
-        libc::sigemptyset(&mut action.sa_mask);
-        libc::sigaction(signal, &action, std::ptr::null_mut());
-    }
-}
-
-#[cfg(unix)]
-extern "C" fn record_interrupt_signal(signal: i32) {
-    INTERRUPT_STATE
-        .pending_signal
-        .store(signal as usize, Ordering::SeqCst);
-
-    // Wake any blocking stdin read so the main loop can notice the pending
-    // interrupt and flush buffered output before exiting.
-    unsafe {
-        libc::close(libc::STDIN_FILENO);
-    }
-}
-
-#[cfg(unix)]
-struct PendingInterruptGuard {
-    active: bool,
-}
-
-#[cfg(unix)]
-impl PendingInterruptGuard {
-    fn install() -> Self {
-        INTERRUPT_STATE.install()
-    }
-}
-
-#[cfg(unix)]
-impl Drop for PendingInterruptGuard {
-    fn drop(&mut self) {
-        if self.active {
-            INTERRUPT_STATE.restore();
-            self.active = false;
-        }
-    }
 }

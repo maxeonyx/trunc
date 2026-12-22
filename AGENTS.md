@@ -76,7 +76,7 @@ When implementing a task from `TODO.md` or a `TASK-*.ignore.md` file:
 
 ## Key Files
 
-- `src/main.rs` - Entry point and CLI parsing
+- `src/main.rs` - Entry point, CLI parsing and signal handling
 - `src/lib.rs` - Core logic (if we split it out)
 - `tests/e2e.rs` - End-to-end tests (existing behavior)
 - `tests/informative_markers.rs` - Tests for informative marker formats (new)
