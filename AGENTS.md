@@ -188,6 +188,16 @@ All markers include the count of lines truncated. In pattern mode, markers also 
 <last L lines>
 ```
 
+**Pattern mode (a match streamed, then turned out to be among the last L lines):**
+
+```
+<first F lines>
+[... 59 lines truncated, match 1 shown ...]
+<context + match 1>
+[... the other 23 of the last 30 lines, going back to line 71 ...]
+<last L lines, without those shown above>
+```
+
 **Interrupted before EOF:**
 
 ```
@@ -203,5 +213,6 @@ Notes:
 - The transition marker between head and tail matches reports hidden matches in that gap
 - The "(N total)" annotation only appears on the end marker, when total > shown
 - Adjacent matches (overlapping contexts) are merged without a marker between them
-- If input is short enough (≤ F + L lines), output is unchanged with no separator
+- `--match-last` counts matches above the tail, and a truncated match is one that is shown nowhere
+- If input is short enough (≤ F + L lines), output is unchanged with no separator, unless a match streamed from it
 - On `SIGINT`/`SIGTERM`, `trunc` flushes the tail buffer before exiting and uses exit codes 130/143

@@ -4,7 +4,7 @@ Smart truncation for pipe output. Like `head` + `tail` with optional grep-style 
 
 **Site:** https://trunc.maxeonyx.com
 
-`trunc` accepts arbitrary piped bytes. It splits stdin on newlines and lossily decodes invalid UTF-8 so unexpected output does not fail the pipeline.
+`trunc` accepts arbitrary piped bytes. It splits stdin on newlines and lossily decodes invalid UTF-8 so unexpected output does not fail the pipeline. It ends the last line with a newline if the input did not.
 
 ## Install
 
@@ -77,15 +77,35 @@ Output:
 line 1
 ...
 line 30
-[... 12 lines truncated, match 1 shown ...]
+[... 11 lines truncated, match 1 shown ...]
+line 42
 line 43
 line 44
 line 45: error occurred here
 line 46
 line 47
 line 48
-[... 42 lines truncated ...]
+[... 22 lines truncated ...]
 line 71
+...
+line 100
+```
+
+Early matches are shown as they arrive, before `trunc` can know that the input is about to end. If one turns out to be among the last lines, the rest of those lines follow it, and a marker says so:
+
+```
+line 30
+[... 59 lines truncated, match 1 shown ...]
+line 90
+...
+line 93: error occurred here
+...
+line 96
+[... the other 23 of the last 30 lines, going back to line 71 ...]
+line 71
+...
+line 89
+line 97
 ...
 line 100
 ```
@@ -100,7 +120,7 @@ trunc -C 0 "error"       # no context, just matching lines
 
 ### Line truncation
 
-Long lines (>200 chars) are automatically truncated:
+Long lines (>200 chars) are automatically truncated when that makes them shorter:
 
 ```bash
 some-command | trunc           # first/last 100 chars per line

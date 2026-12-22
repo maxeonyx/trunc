@@ -74,7 +74,7 @@ Shows:
 6. `[... 48 lines truncated ...]` before the tail
 7. Last 30 lines
 
-Pattern matches follow head/tail philosophy: show first N and last M matches, elide the middle. Early matches stream immediately; recent matches are buffered until EOF/interruption, like tail lines. When all matches fit (≤ match-first + match-last), they're all shown with no elision. When 0 matches found: `[... 980 lines truncated, 0 matches found ...]`
+Pattern matches follow head/tail philosophy: show first N and last M matches, elide the middle. Early matches stream immediately; recent matches are buffered until EOF/interruption, like tail lines. When all matches fit (≤ match-first + match-last), they're all shown with no elision. Streaming a match early means it can turn out to be in the tail: the rest of the tail then follows it, after a marker that says it goes back. When 0 matches found: `[... 980 lines truncated, 0 matches found ...]`
 
 ## Output Size Guarantees
 

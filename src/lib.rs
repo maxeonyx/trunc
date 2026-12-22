@@ -1,6 +1,7 @@
 use regex::Regex;
 use std::collections::VecDeque;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
+use std::mem;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -24,12 +25,6 @@ pub enum RunError {
 pub enum RunOutcome {
     Completed,
     BrokenPipe,
-    Interrupted(InterruptSignal),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FinishReason {
-    Completed,
     Interrupted(InterruptSignal),
 }
 
@@ -61,708 +56,395 @@ pub fn run<R: BufRead, W: Write>(
 /// It is asked after each read, so whoever catches the signal must also end a blocked read.
 pub fn run_interruptible<R: BufRead, W: Write>(
     mut reader: R,
-    writer: W,
+    mut writer: W,
     config: Config,
     interrupted: impl Fn() -> Option<InterruptSignal>,
 ) -> Result<RunOutcome, RunError> {
     let mut truncator = Truncator::new(config).map_err(RunError::InvalidPattern)?;
-    let mut output = Output::new(writer);
-    let mut line_buffer = Vec::new();
 
-    loop {
-        let line = match read_lossy_line(
-            &mut reader,
-            &mut line_buffer,
-            &mut truncator,
-            &mut output,
-            &interrupted,
-        )? {
-            ReadLine::Line(line) => line,
-            ReadLine::Eof => break,
-            ReadLine::Retry => continue,
-        };
-
-        match truncator.process_line(&line, &mut output) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
-                return Ok(RunOutcome::BrokenPipe);
-            }
-            Err(error) => return Err(RunError::Write(error)),
-        }
-
-        if let Some(result) = finish_if_interrupted(&mut truncator, &mut output, &interrupted) {
-            return result;
-        }
-    }
-
-    if let Some(result) = finish_if_interrupted(&mut truncator, &mut output, &interrupted) {
-        return result;
-    }
-
-    finish_with_reason(&mut truncator, &mut output, FinishReason::Completed)
-}
-
-enum ReadLine {
-    Line(String),
-    Eof,
-    Retry,
-}
-
-fn read_lossy_line<R: BufRead, W: Write>(
-    reader: &mut R,
-    line_buffer: &mut Vec<u8>,
-    truncator: &mut Truncator,
-    output: &mut Output<W>,
-    interrupted: &impl Fn() -> Option<InterruptSignal>,
-) -> Result<ReadLine, RunError> {
-    line_buffer.clear();
-
-    let bytes_read = match reader.read_until(b'\n', line_buffer) {
-        Ok(bytes_read) => bytes_read,
-        Err(error) => {
-            if let Some(result) = finish_if_interrupted(truncator, output, interrupted) {
-                return result.map(|_| ReadLine::Eof);
-            }
-
-            if error.kind() == io::ErrorKind::Interrupted {
-                return Ok(ReadLine::Retry);
-            }
-
-            return Err(RunError::Read(error));
-        }
-    };
-
-    if bytes_read == 0 {
-        return Ok(ReadLine::Eof);
-    }
-
-    strip_trailing_newline_bytes(line_buffer);
-    Ok(ReadLine::Line(
-        String::from_utf8_lossy(line_buffer).into_owned(),
-    ))
-}
-
-fn finish_if_interrupted<W: Write>(
-    truncator: &mut Truncator,
-    output: &mut Output<W>,
-    interrupted: &impl Fn() -> Option<InterruptSignal>,
-) -> Option<Result<RunOutcome, RunError>> {
-    interrupted()
-        .map(|signal| finish_with_reason(truncator, output, FinishReason::Interrupted(signal)))
-}
-
-fn finish_with_reason<W: Write>(
-    truncator: &mut Truncator,
-    output: &mut Output<W>,
-    reason: FinishReason,
-) -> Result<RunOutcome, RunError> {
-    match truncator.finish(output, reason) {
-        Ok(()) => Ok(match reason {
-            FinishReason::Completed => RunOutcome::Completed,
-            FinishReason::Interrupted(signal) => RunOutcome::Interrupted(signal),
-        }),
+    match truncate(&mut truncator, &mut reader, &mut writer, interrupted) {
+        Ok(InputEnd::Eof) => Ok(RunOutcome::Completed),
+        Ok(InputEnd::Interrupted(signal)) => Ok(RunOutcome::Interrupted(signal)),
+        Ok(InputEnd::Failed(error)) => Err(RunError::Read(error)),
         Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(RunOutcome::BrokenPipe),
         Err(error) => Err(RunError::Write(error)),
     }
 }
 
-fn strip_trailing_newline_bytes(line: &mut Vec<u8>) {
-    if line.last() == Some(&b'\n') {
-        line.pop();
+enum InputEnd {
+    Eof,
+    Interrupted(InterruptSignal),
+    Failed(io::Error),
+}
 
-        if line.last() == Some(&b'\r') {
-            line.pop();
+/// However the input ends, everything received is accounted for in the output.
+fn truncate<R: BufRead, W: Write>(
+    truncator: &mut Truncator,
+    reader: &mut R,
+    writer: &mut W,
+    interrupted: impl Fn() -> Option<InterruptSignal>,
+) -> io::Result<InputEnd> {
+    let end = loop {
+        let mut line = InputLine::default();
+        let read = line.read(reader, truncator.droppable_width());
+
+        if matches!(read, Ok(ReadEnd::Newline)) || !line.rest.is_empty() {
+            truncator.process_line(&line, writer)?;
+        }
+        if let Some(signal) = interrupted() {
+            break InputEnd::Interrupted(signal);
+        }
+        match read {
+            Ok(ReadEnd::Newline) => {}
+            Ok(ReadEnd::Eof) => break InputEnd::Eof,
+            Err(error) => break InputEnd::Failed(error),
+        }
+    };
+
+    truncator.finish(writer, matches!(end, InputEnd::Interrupted(_)))?;
+    Ok(end)
+}
+
+enum ReadEnd {
+    Newline,
+    Eof,
+}
+
+/// A line as read. The middle of one too long to hold is counted, not kept.
+#[derive(Default)]
+struct InputLine {
+    start: String,
+    dropped: usize,
+    rest: Vec<u8>,
+}
+
+impl InputLine {
+    fn read<R: BufRead>(&mut self, reader: &mut R, width: Option<usize>) -> io::Result<ReadEnd> {
+        let limit = width.map_or(usize::MAX, |width| {
+            width.saturating_mul(8).saturating_add(64 * 1024)
+        });
+
+        loop {
+            let room = limit - self.rest.len();
+            let bytes_read = reader
+                .by_ref()
+                .take(room as u64)
+                .read_until(b'\n', &mut self.rest)?;
+
+            if self.rest.last() == Some(&b'\n') {
+                self.rest.pop();
+                return Ok(ReadEnd::Newline);
+            }
+            match width {
+                Some(width) if bytes_read == room => self.drop_middle(width),
+                _ => return Ok(ReadEnd::Eof),
+            }
         }
     }
-}
 
-fn interrupted_marker(
-    lines_truncated: usize,
-    remaining_matches: usize,
-    total_matches: usize,
-) -> String {
-    if remaining_matches > 0 {
-        format!(
-            "[... {} lines and {} matches truncated ({} total), interrupted ...]",
-            lines_truncated, remaining_matches, total_matches
-        )
-    } else {
-        format!("[... {} lines truncated, interrupted ...]", lines_truncated)
+    fn drop_middle(&mut self, width: usize) {
+        // A char is at most 4 bytes, and a `\r` may end the line. Cutting at the start of a char,
+        // or after 3 stray continuation bytes, leaves the lossy decoding of both sides unchanged.
+        let latest = self.rest.len() - 4 * width - 1;
+        let cut = (latest - 3..=latest)
+            .rev()
+            .find(|&index| self.rest[index] & 0xC0 != 0x80)
+            .unwrap_or(latest);
+
+        let text = String::from_utf8_lossy(&self.rest[..cut]);
+        self.dropped += text.chars().count();
+        if self.start.is_empty() {
+            self.start = text.chars().take(width).collect();
+            self.dropped -= width;
+        }
+        self.rest.drain(..cut);
     }
 }
 
-struct Output<W> {
-    writer: W,
-}
-
-impl<W: Write> Output<W> {
-    fn new(writer: W) -> Self {
-        Self { writer }
-    }
-
-    fn write_line(&mut self, line: &str) -> io::Result<()> {
-        writeln!(self.writer, "{line}")
-    }
-
-    fn write_line_and_flush(&mut self, line: &str) -> io::Result<()> {
-        self.write_line(line)?;
-        self.flush()
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.writer.flush()
-    }
+struct Line {
+    number: usize,
+    text: String,
+    match_number: Option<usize>,
+    shown: bool,
 }
 
 struct Truncator {
-    first_count: usize,
-    last_count: usize,
-    context_size: usize,
-    match_first_count: usize,
-    match_last_count: usize,
-    width: usize,
+    config: Config,
     pattern: Option<Regex>,
     line_number: usize,
-    head_output_count: usize,
-    streamed_match_count: usize,
     total_matches: usize,
-    last_output_line: usize,
-    match_output_ranges: Vec<(usize, usize)>,
-    tail_buffer: VecDeque<(usize, String)>,
-    context_buffer: VecDeque<(usize, String)>,
-    after_context_remaining: usize,
-    deferred_match_groups: VecDeque<MatchGroup>,
-}
-
-#[derive(Clone)]
-struct MatchGroup {
-    match_number: usize,
-    start_line: usize,
-    end_line: usize,
-    lines: Vec<(usize, String)>,
-}
-
-struct PatternFinishState {
-    tail_groups: Vec<MatchGroup>,
-    hidden_transition_matches: usize,
-    hidden_final_gap_matches: usize,
-}
-
-impl MatchGroup {
-    fn new(
-        match_number: usize,
-        match_line: usize,
-        context_size: usize,
-        leading_context: &VecDeque<(usize, String)>,
-        match_content: &str,
-    ) -> Self {
-        let start_line = match_line.saturating_sub(context_size);
-        let end_line = match_line.saturating_add(context_size);
-
-        let mut lines = Vec::new();
-        for (line_number, content) in leading_context {
-            if *line_number >= start_line && *line_number < match_line {
-                lines.push((*line_number, content.clone()));
-            }
-        }
-        lines.push((match_line, match_content.to_string()));
-
-        Self {
-            match_number,
-            start_line,
-            end_line,
-            lines,
-        }
-    }
-
-    fn push_line_if_in_range(&mut self, line_number: usize, content: &str) {
-        if line_number > self.start_line
-            && line_number <= self.end_line
-            && self.lines.last().map(|(number, _)| *number) != Some(line_number)
-        {
-            self.lines.push((line_number, content.to_string()));
-        }
-    }
+    last_shown: usize,
+    stream_until: usize,
+    /// The tail, and before it the context of its first line.
+    recent: VecDeque<Line>,
+    /// Matches above the tail that were not streamed.
+    unstreamed_matches: usize,
+    /// The latest of those, as line number and match number.
+    late_matches: VecDeque<(usize, usize)>,
+    /// Those with their context, each line once.
+    late_lines: VecDeque<Line>,
+    late_until: usize,
 }
 
 impl Truncator {
-    fn new(config: Config) -> Result<Self, regex::Error> {
-        let pattern = match config.pattern {
-            Some(pattern) => Some(Regex::new(&pattern)?),
-            None => None,
-        };
+    fn new(mut config: Config) -> Result<Self, regex::Error> {
+        let pattern = config.pattern.as_deref().map(Regex::new).transpose()?;
+        if pattern.is_none() {
+            config.context = 0;
+        }
 
         Ok(Self {
-            first_count: config.first,
-            last_count: config.last,
-            context_size: config.context,
-            match_first_count: config.match_first,
-            match_last_count: config.match_last,
-            width: config.width,
+            config,
             pattern,
             line_number: 0,
-            head_output_count: 0,
-            streamed_match_count: 0,
             total_matches: 0,
-            last_output_line: 0,
-            match_output_ranges: Vec::new(),
-            tail_buffer: VecDeque::new(),
-            context_buffer: VecDeque::new(),
-            after_context_remaining: 0,
-            deferred_match_groups: VecDeque::new(),
+            last_shown: 0,
+            stream_until: 0,
+            recent: VecDeque::new(),
+            unstreamed_matches: 0,
+            late_matches: VecDeque::new(),
+            late_lines: VecDeque::new(),
+            late_until: 0,
         })
     }
 
-    fn process_line<W: Write>(&mut self, content: &str, output: &mut Output<W>) -> io::Result<()> {
-        self.line_number += 1;
+    /// The width to keep at each end of a long line, if its middle isn't needed.
+    fn droppable_width(&self) -> Option<usize> {
+        (self.pattern.is_none() && self.config.width > 0).then_some(self.config.width)
+    }
 
-        if self.should_stream_head() {
-            self.stream_head_line(output, content)?;
+    fn process_line<W: Write>(&mut self, line: &InputLine, writer: &mut W) -> io::Result<()> {
+        self.line_number += 1;
+        let rest = String::from_utf8_lossy(&line.rest);
+        // The `\r` of a `\r\n` ending is passed on, but is not part of the line's text.
+        let (rest, carriage_return) = match rest.strip_suffix('\r') {
+            Some(rest) => (rest, "\r"),
+            None => (&*rest, ""),
+        };
+        let mut text = truncate_line(&line.start, line.dropped, rest, self.config.width);
+        text.push_str(carriage_return);
+
+        if self.line_number <= self.config.first {
+            writeln!(writer, "{text}")?;
+            self.last_shown = self.line_number;
+            return writer.flush();
+        }
+
+        let is_match = self
+            .pattern
+            .as_ref()
+            .is_some_and(|pattern| pattern.is_match(rest));
+        self.total_matches += usize::from(is_match);
+        let match_number = is_match.then_some(self.total_matches);
+        self.recent.push_back(Line {
+            number: self.line_number,
+            text,
+            match_number,
+            shown: false,
+        });
+
+        self.stream_early_match(match_number, writer)?;
+        self.keep_late_match();
+        if self.recent.len() > self.config.last.saturating_add(self.config.context) {
+            self.recent.pop_front();
+        }
+        Ok(())
+    }
+
+    /// Shows the newest line if it is an early match or in the context after one.
+    fn stream_early_match<W: Write>(
+        &mut self,
+        match_number: Option<usize>,
+        writer: &mut W,
+    ) -> io::Result<()> {
+        let mut from = self.line_number;
+
+        if let Some(match_number) = match_number.filter(|n| *n <= self.config.match_first) {
+            from = self.context_start(self.line_number);
+            let gap = from - self.last_shown - 1;
+            if gap > 0 || match_number == 1 {
+                writeln!(
+                    writer,
+                    "[... {gap} lines truncated, match {match_number} shown ...]"
+                )?;
+            }
+            self.stream_until = self.line_number.saturating_add(self.config.context);
+        } else if self.line_number > self.stream_until {
             return Ok(());
         }
 
-        self.buffer_tail_line(content);
-
-        if self.pattern.is_some() {
-            self.process_pattern_line(output, content)?;
+        let index = self.recent_index(from);
+        for line in self.recent.range_mut(index..) {
+            writeln!(writer, "{}", line.text)?;
+            line.shown = true;
         }
-
-        Ok(())
+        self.last_shown = self.line_number;
+        writer.flush()
     }
 
-    fn should_stream_head(&self) -> bool {
-        self.head_output_count < self.first_count
-    }
-
-    fn stream_head_line<W: Write>(
-        &mut self,
-        output: &mut Output<W>,
-        content: &str,
-    ) -> io::Result<()> {
-        output.write_line_and_flush(&truncate_line(content, self.width))?;
-        self.head_output_count += 1;
-        self.last_output_line = self.line_number;
-        Ok(())
-    }
-
-    fn buffer_tail_line(&mut self, content: &str) {
-        self.tail_buffer
-            .push_back((self.line_number, content.to_string()));
-        if self.tail_buffer.len() > self.last_count {
-            self.tail_buffer.pop_front();
-        }
-    }
-
-    fn process_pattern_line<W: Write>(
-        &mut self,
-        output: &mut Output<W>,
-        content: &str,
-    ) -> io::Result<()> {
-        self.append_line_to_deferred_match_groups(content);
-
-        if self.after_context_remaining > 0 {
-            self.stream_after_context_line(output, content)?;
-        }
-
-        if self.is_match(content) {
-            self.total_matches += 1;
-            self.capture_match_group(content);
-
-            if self.can_show_another_head_match() {
-                self.show_streamed_match(output, content)?;
-            }
-        }
-
-        self.buffer_context_line(content);
-        Ok(())
-    }
-
-    fn stream_after_context_line<W: Write>(
-        &mut self,
-        output: &mut Output<W>,
-        content: &str,
-    ) -> io::Result<()> {
-        if self.line_number > self.last_output_line {
-            self.write_streamed_line(output, self.line_number, content)?;
-        }
-        self.after_context_remaining -= 1;
-        Ok(())
-    }
-
-    fn is_match(&self, content: &str) -> bool {
-        self.pattern
-            .as_ref()
-            .is_some_and(|regex| regex.is_match(content))
-    }
-
-    fn can_show_another_head_match(&self) -> bool {
-        self.streamed_match_count < self.match_first_count
-    }
-
-    fn show_streamed_match<W: Write>(
-        &mut self,
-        output: &mut Output<W>,
-        content: &str,
-    ) -> io::Result<()> {
-        let match_number = self.total_matches;
-        self.streamed_match_count += 1;
-
-        let lines_truncated =
-            self.lines_truncated_before_line(self.line_number.saturating_sub(self.context_size));
-        self.write_match_marker(output, lines_truncated, match_number, 0)?;
-        self.replay_pending_context(output)?;
-
-        if self.line_number > self.last_output_line {
-            self.write_streamed_line(output, self.line_number, content)?;
-        }
-
-        self.after_context_remaining = self.context_size;
-        Ok(())
-    }
-
-    fn write_match_marker<W: Write>(
-        &mut self,
-        output: &mut Output<W>,
-        lines_truncated: usize,
-        match_number: usize,
-        hidden_matches: usize,
-    ) -> io::Result<()> {
-        if lines_truncated > 0 || self.should_show_zero_gap_match_marker(match_number) {
-            let marker = if hidden_matches > 0 {
-                format!(
-                    "[... {} lines and {} matches truncated, match {} shown ...]",
-                    lines_truncated, hidden_matches, match_number
-                )
-            } else {
-                format!(
-                    "[... {} lines truncated, match {} shown ...]",
-                    lines_truncated, match_number
-                )
-            };
-            output.write_line_and_flush(&marker)?;
-        }
-
-        Ok(())
-    }
-
-    fn lines_truncated_before_line(&self, line_number: usize) -> usize {
-        let context_start = line_number;
-        let gap_start = self.last_output_line.saturating_add(1);
-        let gap_end = context_start.max(gap_start);
-        gap_end.saturating_sub(gap_start)
-    }
-
-    fn should_show_zero_gap_match_marker(&self, match_number: usize) -> bool {
-        match_number == 1 && self.last_output_line >= self.first_count
-    }
-
-    fn capture_match_group(&mut self, content: &str) {
-        if self.match_last_count == 0 {
+    /// Keeps the latest unstreamed matches above the tail. A match is known to be above it only
+    /// once it is older than the last `last` lines.
+    fn keep_late_match(&mut self) {
+        let leaving_tail = self.line_number.saturating_sub(self.config.last);
+        if leaving_tail <= self.config.first {
             return;
         }
 
-        self.deferred_match_groups.push_back(MatchGroup::new(
-            self.total_matches,
-            self.line_number,
-            self.context_size,
-            &self.context_buffer,
-            content,
-        ));
-
-        while self.deferred_match_groups.len() > self.match_last_count {
-            self.deferred_match_groups.pop_front();
-        }
-    }
-
-    fn append_line_to_deferred_match_groups(&mut self, content: &str) {
-        for group in &mut self.deferred_match_groups {
-            group.push_line_if_in_range(self.line_number, content);
-        }
-    }
-
-    fn replay_pending_context<W: Write>(&mut self, output: &mut Output<W>) -> io::Result<()> {
-        let pending_context: Vec<(usize, String)> = self.context_buffer.iter().cloned().collect();
-        for (context_line_number, context_content) in pending_context {
-            if context_line_number > self.last_output_line && context_line_number < self.line_number
-            {
-                self.write_streamed_line(output, context_line_number, &context_content)?;
+        let line = &self.recent[self.recent_index(leaving_tail)];
+        if let (Some(match_number), false) = (line.match_number, line.shown) {
+            self.unstreamed_matches += 1;
+            self.late_until = self.late_until.max(self.context_start(leaving_tail) - 1);
+            self.late_matches.push_back((leaving_tail, match_number));
+            if self.late_matches.len() > self.config.match_last {
+                self.late_matches.pop_front();
             }
-        }
-        Ok(())
-    }
-
-    fn buffer_context_line(&mut self, content: &str) {
-        self.context_buffer
-            .push_back((self.line_number, content.to_string()));
-        if self.context_buffer.len() > self.context_size {
-            self.context_buffer.pop_front();
-        }
-    }
-
-    fn finish<W: Write>(&mut self, output: &mut Output<W>, reason: FinishReason) -> io::Result<()> {
-        let total_lines = self.line_number;
-        if total_lines == 0 {
-            return output.flush();
-        }
-
-        let tail_start = if total_lines > self.last_count {
-            (total_lines - self.last_count).saturating_add(1)
-        } else {
-            1
-        };
-        let needs_truncation = total_lines > self.first_count.saturating_add(self.last_count);
-
-        if self.pattern.is_some() {
-            self.finish_pattern_output(output, reason, tail_start, needs_truncation)?;
-        } else if let Some(marker) = self.final_default_marker(reason, needs_truncation) {
-            output.write_line(&marker)?;
-        }
-
-        for (tail_line_number, tail_content) in &self.tail_buffer {
-            if *tail_line_number > self.first_count && !self.was_output_in_match(*tail_line_number)
+            let start = self
+                .late_matches
+                .front()
+                .map_or(usize::MAX, |(number, _)| self.context_start(*number));
+            while self
+                .late_lines
+                .front()
+                .is_some_and(|line| line.number < start)
             {
-                output.write_line(&truncate_line(tail_content, self.width))?;
+                self.late_lines.pop_front();
             }
         }
 
-        output.flush()
+        if let Some((number, _)) = self.late_matches.back() {
+            let until = self
+                .line_number
+                .min(number.saturating_add(self.config.context));
+            while self.late_until < until {
+                self.late_until += 1;
+                let line = &self.recent[self.recent_index(self.late_until)];
+                self.late_lines.push_back(Line {
+                    text: line.text.clone(),
+                    ..*line
+                });
+            }
+        }
     }
 
-    fn finish_pattern_output<W: Write>(
-        &mut self,
-        output: &mut Output<W>,
-        reason: FinishReason,
-        tail_start: usize,
-        needs_truncation: bool,
-    ) -> io::Result<()> {
-        let finish_state = self.pattern_finish_state();
+    fn finish<W: Write>(&mut self, writer: &mut W, interrupted: bool) -> io::Result<()> {
+        let tail_start = self
+            .line_number
+            .saturating_sub(self.config.last)
+            .max(self.config.first.min(self.line_number))
+            + 1;
+        let interruption = if interrupted { ", interrupted" } else { "" };
 
-        if let Some(marker) = self.transition_marker(reason, &finish_state) {
-            output.write_line(&marker)?;
-        }
+        let hidden_matches = self.show_late_matches(writer, tail_start, interruption)?;
 
-        self.write_deferred_match_groups(output, &finish_state.tail_groups)?;
-
-        if let Some(marker) =
-            self.final_pattern_tail_marker(reason, tail_start, needs_truncation, &finish_state)
-        {
-            output.write_line(&marker)?;
-        }
-
-        Ok(())
-    }
-
-    fn pattern_finish_state(&self) -> PatternFinishState {
-        let tail_groups: Vec<MatchGroup> = self
-            .deferred_match_groups
+        let tail: Vec<&Line> = self
+            .recent
             .iter()
-            .filter(|group| group.match_number > self.streamed_match_count)
-            .cloned()
+            .filter(|line| line.number >= tail_start && !line.shown)
             .collect();
-        let hidden_transition_matches = self
-            .total_matches
-            .saturating_sub(self.streamed_match_count.saturating_add(tail_groups.len()));
-        let hidden_final_gap_matches = if tail_groups.is_empty() {
-            self.total_matches.saturating_sub(self.streamed_match_count)
-        } else {
-            0
-        };
+        let gap = tail_start.saturating_sub(self.last_shown + 1);
+        let is_cut = self.line_number > self.config.first.saturating_add(self.config.last);
 
-        PatternFinishState {
-            tail_groups,
-            hidden_transition_matches,
-            hidden_final_gap_matches,
-        }
-    }
-
-    fn final_pattern_tail_marker(
-        &self,
-        reason: FinishReason,
-        tail_start: usize,
-        needs_truncation: bool,
-        finish_state: &PatternFinishState,
-    ) -> Option<String> {
-        if self.total_matches > 0 {
-            return self.final_pattern_marker_with_matches(reason, tail_start, finish_state);
-        }
-
-        if !needs_truncation {
-            return None;
-        }
-
-        let lines_truncated = self.line_number - self.first_count - self.last_count;
-        Some(match reason {
-            FinishReason::Interrupted(_) => {
-                interrupted_marker(lines_truncated, 0, self.total_matches)
+        match tail.first() {
+            // An early match streamed before the lines above it were known to be in the tail.
+            Some(line) if line.number < self.last_shown => writeln!(
+                writer,
+                "[... the other {} of the last {} lines, going back to line {}{interruption} ...]",
+                tail.len(),
+                self.line_number + 1 - tail_start,
+                line.number
+            )?,
+            _ if gap > 0 || (interrupted && is_cut) => {
+                let truncated = if hidden_matches > 0 {
+                    format!(
+                        "and {hidden_matches} matches truncated ({} total)",
+                        self.total_matches
+                    )
+                } else if self.pattern.is_some() && self.total_matches == 0 && !interrupted {
+                    "truncated, 0 matches found".to_string()
+                } else {
+                    "truncated".to_string()
+                };
+                writeln!(writer, "[... {gap} lines {truncated}{interruption} ...]")?;
             }
-            FinishReason::Completed => {
-                format!(
-                    "[... {} lines truncated, 0 matches found ...]",
-                    lines_truncated
-                )
-            }
-        })
-    }
-
-    fn final_pattern_marker_with_matches(
-        &self,
-        reason: FinishReason,
-        tail_start: usize,
-        finish_state: &PatternFinishState,
-    ) -> Option<String> {
-        let lines_truncated = self.lines_truncated_before_tail(tail_start);
-        let remaining_matches = finish_state.hidden_final_gap_matches;
-
-        if lines_truncated == 0 && remaining_matches == 0 {
-            return None;
+            _ => {}
         }
 
-        Some(match reason {
-            FinishReason::Interrupted(_) => {
-                interrupted_marker(lines_truncated, remaining_matches, self.total_matches)
-            }
-            FinishReason::Completed if remaining_matches > 0 => format!(
-                "[... {} lines and {} matches truncated ({} total) ...]",
-                lines_truncated, remaining_matches, self.total_matches
-            ),
-            FinishReason::Completed => format!("[... {} lines truncated ...]", lines_truncated),
-        })
-    }
-
-    fn lines_truncated_before_tail(&self, tail_start: usize) -> usize {
-        let gap_start = self.last_output_line.saturating_add(1);
-        let gap_end = tail_start;
-        gap_end.saturating_sub(gap_start)
-    }
-
-    fn transition_marker(
-        &self,
-        reason: FinishReason,
-        finish_state: &PatternFinishState,
-    ) -> Option<String> {
-        let first_tail_group = finish_state.tail_groups.first()?;
-        if finish_state.hidden_transition_matches == 0 {
-            return None;
+        for line in tail {
+            writeln!(writer, "{}", line.text)?;
         }
-        let lines_truncated = self.lines_truncated_before_line(first_tail_group.start_line);
-
-        Some(match reason {
-            FinishReason::Interrupted(_) => format!(
-                "[... {} lines and {} matches truncated, match {} shown, interrupted ...]",
-                lines_truncated,
-                finish_state.hidden_transition_matches,
-                first_tail_group.match_number
-            ),
-            FinishReason::Completed => format!(
-                "[... {} lines and {} matches truncated, match {} shown ...]",
-                lines_truncated,
-                finish_state.hidden_transition_matches,
-                first_tail_group.match_number
-            ),
-        })
+        writer.flush()
     }
 
-    fn write_deferred_match_groups<W: Write>(
+    /// Returns how many matches are hidden and not yet reported in a marker.
+    fn show_late_matches<W: Write>(
         &mut self,
-        output: &mut Output<W>,
-        tail_groups: &[MatchGroup],
-    ) -> io::Result<()> {
-        let has_transition_marker = !tail_groups.is_empty()
-            && self
-                .total_matches
-                .saturating_sub(self.streamed_match_count.saturating_add(tail_groups.len()))
-                > 0;
+        writer: &mut W,
+        tail_start: usize,
+        interruption: &str,
+    ) -> io::Result<usize> {
+        // Context after a late match can reach into the tail, which is shown separately.
+        self.late_lines.retain(|line| line.number < tail_start);
+        let late_shown = self
+            .late_lines
+            .iter()
+            .filter(|line| line.match_number.is_some())
+            .count();
+        let mut hidden_matches = self.unstreamed_matches - late_shown;
 
-        for (index, group) in tail_groups.iter().enumerate() {
-            let needs_marker = index > 0 || !has_transition_marker;
-
-            if needs_marker {
-                let lines_truncated = self.lines_truncated_before_line(group.start_line);
-                if lines_truncated > 0 || self.should_show_zero_gap_match_marker(group.match_number)
-                {
-                    self.write_match_marker(output, lines_truncated, group.match_number, 0)?;
-                }
+        for (number, match_number) in mem::take(&mut self.late_matches) {
+            let gap = self.context_start(number) - self.last_shown - 1;
+            if hidden_matches > 0 {
+                writeln!(
+                    writer,
+                    "[... {gap} lines and {hidden_matches} matches truncated, \
+                     match {match_number} shown{interruption} ...]"
+                )?;
+                hidden_matches = 0;
+            } else if gap > 0 || match_number == 1 {
+                writeln!(
+                    writer,
+                    "[... {gap} lines truncated, match {match_number} shown ...]"
+                )?;
             }
 
-            for (line_number, content) in &group.lines {
-                if *line_number > self.last_output_line && *line_number <= self.line_number {
-                    self.write_streamed_line(output, *line_number, content)?;
-                }
-            }
-        }
-
-        Ok(())
-    }
-
-    fn final_default_marker(&self, reason: FinishReason, needs_truncation: bool) -> Option<String> {
-        if !needs_truncation {
-            return None;
-        }
-
-        let lines_truncated = self.line_number - self.first_count - self.last_count;
-        Some(match reason {
-            FinishReason::Interrupted(_) => {
-                interrupted_marker(lines_truncated, 0, self.total_matches)
-            }
-            FinishReason::Completed => format!("[... {} lines truncated ...]", lines_truncated),
-        })
-    }
-
-    fn write_streamed_line<W: Write>(
-        &mut self,
-        output: &mut Output<W>,
-        line_number: usize,
-        content: &str,
-    ) -> io::Result<()> {
-        output.write_line_and_flush(&truncate_line(content, self.width))?;
-        self.record_match_output(line_number);
-        self.last_output_line = line_number;
-        Ok(())
-    }
-
-    fn record_match_output(&mut self, line_number: usize) {
-        if let Some((_, end)) = self.match_output_ranges.last_mut() {
-            if line_number == end.saturating_add(1) {
-                *end = line_number;
-                return;
+            let context_end = number.saturating_add(self.config.context);
+            let group = self
+                .late_lines
+                .partition_point(|line| line.number <= context_end);
+            for line in self.late_lines.drain(..group) {
+                writeln!(writer, "{}", line.text)?;
+                self.last_shown = line.number;
             }
         }
 
-        self.match_output_ranges.push((line_number, line_number));
+        Ok(hidden_matches)
     }
 
-    fn was_output_in_match(&self, line_number: usize) -> bool {
-        let range_index = self
-            .match_output_ranges
-            .partition_point(|(_, end)| *end < line_number);
+    /// The first unshown line in the context of the line `number`.
+    fn context_start(&self, number: usize) -> usize {
+        number
+            .saturating_sub(self.config.context)
+            .max(self.last_shown + 1)
+    }
 
-        self.match_output_ranges
-            .get(range_index)
-            .is_some_and(|(start, end)| line_number >= *start && line_number <= *end)
+    fn recent_index(&self, number: usize) -> usize {
+        self.recent.len() - 1 - (self.line_number - number)
     }
 }
 
-fn truncate_line(line: &str, width: usize) -> String {
-    if width == 0 {
-        return line.to_string();
+fn truncate_line(start: &str, dropped: usize, rest: &str, width: usize) -> String {
+    let rest_count = rest.chars().count();
+    let char_count = start.chars().count() + dropped + rest_count;
+    if width == 0 || char_count <= width.saturating_mul(2) {
+        return rest.to_string();
     }
 
-    let char_count = line.chars().count();
-    let max_len = width.saturating_mul(2);
-
-    if char_count <= max_len {
-        return line.to_string();
+    let marker = format!("[... {} chars ...]", char_count - 2 * width);
+    if 2 * width + marker.len() >= char_count {
+        return rest.to_string();
     }
 
-    let removed = char_count - max_len;
-    let marker = format!("[... {} chars ...]", removed);
-
-    let result_len = width.saturating_add(marker.len()).saturating_add(width);
-    if result_len >= char_count {
-        return line.to_string();
-    }
-
-    let first: String = line.chars().take(width).collect();
-    let last: String = line.chars().skip(char_count - width).collect();
-    format!("{}{}{}", first, marker, last)
+    let first: String = start.chars().chain(rest.chars()).take(width).collect();
+    let last: String = rest.chars().skip(rest_count - width).collect();
+    format!("{first}{marker}{last}")
 }

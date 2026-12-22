@@ -8,6 +8,7 @@
 
 use clap::Parser;
 use std::env;
+use std::ffi::OsString;
 use std::io;
 use std::process;
 use trunc::{run_interruptible, Config, RunError, RunOutcome};
@@ -141,7 +142,7 @@ fn main() {
 }
 
 fn try_handle_version_request() -> bool {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let args: Vec<OsString> = env::args_os().skip(1).collect();
 
     if is_version_json_request(&args) {
         println!(
@@ -159,17 +160,20 @@ fn try_handle_version_request() -> bool {
     false
 }
 
-fn is_version_request(args: &[String]) -> bool {
-    args.len() == 1 && matches!(args[0].as_str(), "--version" | "-V")
+fn is_version_request(args: &[OsString]) -> bool {
+    args.len() == 1 && is_version_flag(&args[0])
 }
 
-fn is_version_json_request(args: &[String]) -> bool {
-    args.iter()
-        .any(|arg| matches!(arg.as_str(), "--version" | "-V"))
+fn is_version_json_request(args: &[OsString]) -> bool {
+    args.iter().any(is_version_flag)
         && args.iter().any(|arg| arg == "--json")
         && args
             .iter()
-            .all(|arg| matches!(arg.as_str(), "--version" | "-V" | "--json"))
+            .all(|arg| is_version_flag(arg) || arg == "--json")
+}
+
+fn is_version_flag(arg: &OsString) -> bool {
+    arg == "--version" || arg == "-V"
 }
 
 /// SIGINT and SIGTERM end the input rather than the process, so the tail still gets printed.
