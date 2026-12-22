@@ -8,9 +8,10 @@
 
 use clap::Parser;
 use std::env;
+use std::ffi::OsString;
 use std::io;
 use std::process;
-use trunc::{run, Config, RunError, RunOutcome};
+use trunc::{run_interruptible, Config, RunError, RunOutcome};
 
 const AFTER_HELP: &str = "Examples:\n  $ seq 1 100 | trunc\n  $ seq 1 100 | trunc --first 10 --last 20\n  $ printf '%s\\n' ok WARNING done | trunc WARNING\n  $ python3 -c \"print('x'*240); print('timeout after 30s'); print('y'*240)\" | trunc --width 20 timeout";
 const MAX_NUMERIC_LIMIT: usize = 1_000_000;
@@ -118,7 +119,9 @@ fn main() {
     let stdin = io::stdin();
     let stdout = io::stdout();
 
-    match run(stdin.lock(), stdout.lock(), args.into()) {
+    interrupt::catch();
+
+    match run_interruptible(stdin.lock(), stdout.lock(), args.into(), interrupt::pending) {
         Ok(RunOutcome::Completed | RunOutcome::BrokenPipe) => {}
         Ok(RunOutcome::Interrupted(signal)) => {
             process::exit(signal.exit_code());
@@ -139,7 +142,7 @@ fn main() {
 }
 
 fn try_handle_version_request() -> bool {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let args: Vec<OsString> = env::args_os().skip(1).collect();
 
     if is_version_json_request(&args) {
         println!(
@@ -157,15 +160,70 @@ fn try_handle_version_request() -> bool {
     false
 }
 
-fn is_version_request(args: &[String]) -> bool {
-    args.len() == 1 && matches!(args[0].as_str(), "--version" | "-V")
+fn is_version_request(args: &[OsString]) -> bool {
+    args.len() == 1 && is_version_flag(&args[0])
 }
 
-fn is_version_json_request(args: &[String]) -> bool {
-    args.iter()
-        .any(|arg| matches!(arg.as_str(), "--version" | "-V"))
+fn is_version_json_request(args: &[OsString]) -> bool {
+    args.iter().any(is_version_flag)
         && args.iter().any(|arg| arg == "--json")
         && args
             .iter()
-            .all(|arg| matches!(arg.as_str(), "--version" | "-V" | "--json"))
+            .all(|arg| is_version_flag(arg) || arg == "--json")
+}
+
+fn is_version_flag(arg: &OsString) -> bool {
+    arg == "--version" || arg == "-V"
+}
+
+/// SIGINT and SIGTERM end the input rather than the process, so the tail still gets printed.
+#[cfg(unix)]
+mod interrupt {
+    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::{mem, ptr};
+    use trunc::InterruptSignal;
+
+    static PENDING: AtomicI32 = AtomicI32::new(0);
+
+    pub fn catch() {
+        for signal in [libc::SIGINT, libc::SIGTERM] {
+            // SAFETY: the action is fully set up, and `record` is async-signal-safe.
+            // `sigaction` can't fail: both signals can be caught, and the pointers are valid.
+            unsafe {
+                let mut action: libc::sigaction = mem::zeroed();
+                action.sa_sigaction = record as *const () as usize;
+                libc::sigemptyset(&mut action.sa_mask);
+                libc::sigaction(signal, &action, ptr::null_mut());
+            }
+        }
+    }
+
+    pub fn pending() -> Option<InterruptSignal> {
+        match PENDING.load(Ordering::SeqCst) {
+            libc::SIGINT => Some(InterruptSignal::SigInt),
+            libc::SIGTERM => Some(InterruptSignal::SigTerm),
+            _ => None,
+        }
+    }
+
+    extern "C" fn record(signal: i32) {
+        PENDING.store(signal, Ordering::SeqCst);
+
+        // Ends a blocked read of stdin, so the main loop notices the signal.
+        // SAFETY: `close` is async-signal-safe, and this process opens nothing that could reuse fd 0.
+        unsafe {
+            libc::close(libc::STDIN_FILENO);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+mod interrupt {
+    use trunc::InterruptSignal;
+
+    pub fn catch() {}
+
+    pub fn pending() -> Option<InterruptSignal> {
+        None
+    }
 }

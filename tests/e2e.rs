@@ -1397,12 +1397,11 @@ mod output_size {
 // =============================================================================
 
 mod streaming {
-    use std::io::ErrorKind;
     use std::io::{BufRead, BufReader, Write};
     use std::process::{Command, Stdio};
     use std::sync::mpsc;
     use std::thread::JoinHandle;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     /// Get path to the trunc binary
     fn trunc_bin() -> std::path::PathBuf {
@@ -1414,6 +1413,52 @@ mod streaming {
             let reader = BufReader::new(stdout);
             reader.lines().map_while(Result::ok).collect()
         })
+    }
+
+    /// How long a test waits for what it expects, however busy the machine is.
+    const PATIENCE: Duration = Duration::from_secs(30);
+
+    fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
+        let deadline = Instant::now() + PATIENCE;
+        while !condition() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Receives lines until one contains `last`, or the test's patience runs out.
+    fn receive_until(lines: &mpsc::Receiver<String>, last: &str) -> Vec<String> {
+        let mut received = Vec::new();
+        while let Ok(line) = lines.recv_timeout(PATIENCE) {
+            let is_last = line.contains(last);
+            received.push(line);
+            if is_last {
+                break;
+            }
+        }
+        received
+    }
+
+    /// Waits until `trunc` has read and handled everything written to it so far.
+    #[cfg(target_os = "linux")]
+    fn wait_until_idle(pid: u32, stdin: &std::process::ChildStdin) {
+        use std::os::fd::AsRawFd;
+
+        wait_until("trunc to block on empty input", || {
+            let mut unread = 0;
+            // SAFETY: `FIONREAD` writes one `c_int`, and `unread` outlives the call.
+            let result = unsafe { libc::ioctl(stdin.as_raw_fd(), libc::FIONREAD, &mut unread) };
+            assert_eq!(result, 0, "failed to query the pipe");
+
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .expect("trunc should be running");
+            unread == 0 && stat.contains(") S ")
+        });
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    fn wait_until_idle(_pid: u32, _stdin: &std::process::ChildStdin) {
+        std::thread::sleep(Duration::from_millis(50));
     }
 
     #[cfg(unix)]
@@ -1430,7 +1475,6 @@ mod streaming {
         for i in range {
             writeln!(stdin, "{}", decorate(i)).unwrap();
             stdin.flush().unwrap();
-            std::thread::sleep(Duration::from_millis(2));
         }
     }
 
@@ -1462,14 +1506,8 @@ mod streaming {
         }
         stdin.flush().unwrap();
 
-        // Wait briefly for trunc to process
-        std::thread::sleep(Duration::from_millis(100));
-
-        // Check what we've received SO FAR (stdin is still open!)
-        let mut received_before_more_input = Vec::new();
-        while let Ok(line) = rx.try_recv() {
-            received_before_more_input.push(line);
-        }
+        // Check what we receive while stdin is still open
+        let received_before_more_input = receive_until(&rx, "line 30");
 
         // We should have received the first 30 lines already
         assert!(
@@ -1517,13 +1555,9 @@ mod streaming {
             writeln!(stdin, "line {}", i).unwrap();
         }
         stdin.flush().unwrap();
-        std::thread::sleep(Duration::from_millis(50));
 
         // Check head lines arrived
-        let mut received = Vec::new();
-        while let Ok(line) = rx.try_recv() {
-            received.push(line);
-        }
+        let mut received = receive_until(&rx, "line 30");
         assert!(
             received.len() >= 30,
             "Head lines should stream immediately. Got {} lines: {:?}",
@@ -1541,12 +1575,9 @@ mod streaming {
             writeln!(stdin, "line {}", i).unwrap();
         }
         stdin.flush().unwrap();
-        std::thread::sleep(Duration::from_millis(100));
 
         // Check that match has streamed (stdin still open!)
-        while let Ok(line) = rx.try_recv() {
-            received.push(line);
-        }
+        received.extend(receive_until(&rx, "line 48"));
 
         let has_match_marker = received.iter().any(|l| l.contains("match 1 shown"));
         let has_error_line = received.iter().any(|l| l.contains("ERROR"));
@@ -1578,46 +1609,19 @@ mod streaming {
         let mut stdin = child.stdin.take().expect("Failed to open stdin");
         drop(child.stdout.take());
 
-        let writer = std::thread::spawn(move || {
-            let mut writes_before_break = 0usize;
+        // Stdin stays open, so only the failed write of this line can end trunc.
+        writeln!(stdin, "line 1").unwrap();
 
-            for i in 1..=1000 {
-                match writeln!(stdin, "line {}", i) {
-                    Ok(()) => writes_before_break += 1,
-                    Err(error) => {
-                        assert_eq!(
-                            error.kind(),
-                            ErrorKind::BrokenPipe,
-                            "Expected broken pipe when trunc exits early, got: {error}"
-                        );
-                        return writes_before_break;
-                    }
-                }
-
-                stdin.flush().unwrap();
-                std::thread::sleep(Duration::from_millis(5));
-            }
-
-            writes_before_break
+        let mut status = None;
+        wait_until("trunc to exit after its first failed write", || {
+            status = child.try_wait().expect("Failed to poll child status");
+            status.is_some()
         });
 
-        let status = loop {
-            if let Some(status) = child.try_wait().expect("Failed to poll child status") {
-                break status;
-            }
-
-            std::thread::sleep(Duration::from_millis(10));
-        };
-
-        let writes_before_break = writer.join().expect("writer thread panicked");
-
+        let status = status.expect("trunc should have exited");
         assert!(
             status.success(),
             "Broken pipe should be a clean exit: {status}"
-        );
-        assert!(
-            writes_before_break < 20,
-            "trunc should stop reading promptly after stdout closes; accepted {writes_before_break} lines"
         );
     }
 
@@ -1635,7 +1639,7 @@ mod streaming {
         let reader = spawn_stdout_reader(stdout);
 
         write_numbered_lines(&mut stdin, 1..=100, |i| format!("line {}", i));
-        std::thread::sleep(Duration::from_millis(50));
+        wait_until_idle(child.id(), &stdin);
 
         send_signal(child.id(), libc::SIGINT);
 
@@ -1688,7 +1692,7 @@ mod streaming {
                 format!("line {}", i)
             }
         });
-        std::thread::sleep(Duration::from_millis(50));
+        wait_until_idle(child.id(), &stdin);
 
         send_signal(child.id(), libc::SIGTERM);
 
@@ -1738,7 +1742,7 @@ mod streaming {
         let reader = spawn_stdout_reader(stdout);
 
         write_numbered_lines(&mut stdin, 1..=40, |i| format!("line {}", i));
-        std::thread::sleep(Duration::from_millis(50));
+        wait_until_idle(child.id(), &stdin);
 
         send_signal(child.id(), libc::SIGINT);
 
