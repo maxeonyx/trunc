@@ -2,6 +2,7 @@ use regex::Regex;
 use std::collections::VecDeque;
 use std::io::{self, BufRead, Read, Write};
 use std::mem;
+use std::ops::Range;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -221,7 +222,13 @@ impl Truncator {
             Some(rest) => (rest, "\r"),
             None => (&*rest, ""),
         };
-        let mut text = truncate_line(&line.start, line.dropped, rest, self.config.width);
+        let mut text = truncate_line(
+            &line.start,
+            line.dropped,
+            rest,
+            self.config.width,
+            self.pattern.as_ref(),
+        );
         text.push_str(carriage_return);
 
         if self.line_number <= self.config.first {
@@ -432,19 +439,97 @@ impl Truncator {
     }
 }
 
-fn truncate_line(start: &str, dropped: usize, rest: &str, width: usize) -> String {
-    let rest_count = rest.chars().count();
-    let char_count = start.chars().count() + dropped + rest_count;
-    if width == 0 || char_count <= width.saturating_mul(2) {
+/// Lines are measured in chars. A `pattern` needs all of the line to be in `rest`.
+fn truncate_line(
+    start: &str,
+    dropped: usize,
+    rest: &str,
+    width: usize,
+    pattern: Option<&Regex>,
+) -> String {
+    let rest_start = start.chars().count() + dropped;
+    let length = rest_start + rest.chars().count();
+    if width == 0 || length <= width.saturating_mul(2) {
         return rest.to_string();
     }
 
-    let marker = format!("[... {} chars ...]", char_count - 2 * width);
-    if 2 * width + marker.len() >= char_count {
-        return rest.to_string();
+    let matches = || pattern.into_iter().flat_map(|p| matches_in_chars(p, rest));
+    let mut text = String::new();
+    let mut end = 0;
+    for piece in pieces_to_show(length, width, matches) {
+        if piece.start > end {
+            let hidden = end..piece.start;
+            let marker = cut_marker(
+                hidden.len(),
+                matches().filter(|m| hidden.contains(&m.start)).count(),
+            );
+            if marker.len() < hidden.len() {
+                text.push_str(&marker);
+                end = piece.start;
+            }
+        }
+        // What a marker would not shorten is shown, along with the piece after it.
+        let shown = end..piece.end.max(end);
+        let (source, offset) = if shown.start < rest_start {
+            (start, 0)
+        } else {
+            (rest, rest_start)
+        };
+        text.extend(source.chars().skip(shown.start - offset).take(shown.len()));
+        end = shown.end;
     }
+    text
+}
 
-    let first: String = start.chars().chain(rest.chars()).take(width).collect();
-    let last: String = rest.chars().skip(rest_count - width).collect();
-    format!("{first}{marker}{last}")
+/// The two ends of a line longer than `2 * width`. If those would hide part of a match, half of
+/// that goes to the first match that the shorter ends don't show.
+fn pieces_to_show<M: Iterator<Item = Range<usize>>>(
+    length: usize,
+    width: usize,
+    matches: impl Fn() -> M,
+) -> Vec<Range<usize>> {
+    let hidden_by_ends = |end: usize| matches().find(|m| m.end > end && m.start < length - end);
+    let end = width / 2;
+    let half = width - end;
+    // Shorter ends show no more, so the second search finds something whenever the first does.
+    let Some(found) = hidden_by_ends(width).and_then(|_| hidden_by_ends(end)) else {
+        return vec![0..width, length - width..length];
+    };
+    // A match longer than `2 * half` is itself cut, to its two ends.
+    let around = (2 * half).saturating_sub(found.len()) / 2;
+    let from = found.start.saturating_sub(around).max(end);
+    let to = (found.end + around).max(from + 2 * half).min(length - end);
+    let from = from.min(to - 2 * half);
+    vec![
+        0..end,
+        from..from + half,
+        to - half..to,
+        length - end..length,
+    ]
+}
+
+/// Leaves out empty matches: a cut can't hide those.
+fn matches_in_chars<'a>(
+    pattern: &'a Regex,
+    text: &'a str,
+) -> impl Iterator<Item = Range<usize>> + 'a {
+    let mut byte = 0;
+    let mut char = 0;
+    let mut char_at = move |index: usize| {
+        char += text[byte..index].chars().count();
+        byte = index;
+        char
+    };
+    pattern
+        .find_iter(text)
+        .filter(|found| !found.is_empty())
+        .map(move |found| char_at(found.start())..char_at(found.end()))
+}
+
+fn cut_marker(chars: usize, matches: usize) -> String {
+    if matches == 0 {
+        format!("[... {chars} chars ...]")
+    } else {
+        format!("[... {chars} chars and {matches} matches ...]")
+    }
 }

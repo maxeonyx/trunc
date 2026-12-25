@@ -80,6 +80,7 @@ When implementing a task from `TODO.md` or a `TASK-*.ignore.md` file:
 - `src/lib.rs` - Core logic (if we split it out)
 - `tests/e2e.rs` - End-to-end tests (existing behavior)
 - `tests/informative_markers.rs` - Tests for informative marker formats (new)
+- `tests/match_in_long_line.rs` - Tests that a line cut shows the match
 - `VISION.md` - Project vision and requirements
 - `TODO.md` - Task tracking
 - `.github/workflows/ci.yml` - CI/CD pipeline (check, build, release, pages — all in one file)
@@ -134,6 +135,12 @@ Lines are truncated only when doing so makes the output strictly shorter. The ma
 
 ```
 <first 100 chars>[... 500 chars ...]<last 100 chars>
+```
+
+When the ends would hide part of a match, they shrink to half, and the other half goes to the first match they don't show (to both its ends, if it is longer than that). A marker counts any more matches that start in what it hides:
+
+```
+<first 50 chars>[... 300 chars ...]<100 chars around the match>[... 900 chars and 2 matches ...]<last 50 chars>
 ```
 
 Use `-w 0` to disable line truncation.

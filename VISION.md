@@ -24,6 +24,8 @@ Long lines are truncated to show the first 100 and last 100 characters, with a m
 <first 100 chars>[... 500 chars ...]<last 100 chars>
 ```
 
+A line that matches the pattern always shows a match: when the ends would hide one, half of their characters go to the first match they don't show, and markers count any more that are hidden (`[... 900 chars and 2 matches ...]`).
+
 Lines are only truncated when the result would be strictly shorter than the original (accounting for the marker length). Use `-w 0` to disable.
 
 ### Default Mode (No Pattern)

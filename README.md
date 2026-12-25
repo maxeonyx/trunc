@@ -134,6 +134,14 @@ Output for long lines:
 <first 100 chars>[... 500 chars ...]<last 100 chars>
 ```
 
+When that would hide a match of the pattern, the same 200 chars go 50 to each end of the line and 100 around the first match the ends don't show, and a marker counts any more matches that start in what it hides:
+
+```
+<first 50 chars>[... 300 chars ...]<100 chars around the match>[... 900 chars and 2 matches ...]<last 50 chars>
+```
+
+A match longer than its 100 chars shows its first and last 50.
+
 ### Interrupted pipelines
 
 If `trunc` receives `SIGINT` or `SIGTERM`, it flushes the tail buffer before exiting so you still see the most recent lines received:
