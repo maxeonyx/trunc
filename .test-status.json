@@ -114,6 +114,12 @@
     "trunc::informative_markers$pattern_informative_markers::zero_matches_found": "passing",
     "trunc::library_signals$a_signal_during_concurrent_runs_goes_to_the_host": "passing",
     "trunc::library_signals$host_signal_handlers_survive_a_run": "passing",
+    "trunc::match_in_long_line$a_match_among_wide_characters_and_colour_codes_is_shown": "passing",
+    "trunc::match_in_long_line$a_match_in_the_middle_of_a_long_line_is_shown_and_its_context_lines_are_cut_as_usual": "passing",
+    "trunc::match_in_long_line$a_match_is_shown_in_a_long_line_among_the_first_or_last_lines": "passing",
+    "trunc::match_in_long_line$a_match_longer_than_the_width_shows_both_its_ends": "passing",
+    "trunc::match_in_long_line$a_match_that_the_edge_of_a_cut_would_split_is_shown_whole": "passing",
+    "trunc::match_in_long_line$matches_that_a_cut_still_hides_are_counted_in_its_marker": "passing",
     "trunc::numeric_limits$pathological_numeric_limits_are_rejected_before_reading_input": "passing",
     "trunc::version_json$version_json_flag_prints_machine_readable_version": "passing"
   }
