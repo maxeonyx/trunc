@@ -18,7 +18,7 @@ const MAX_NUMERIC_LIMIT: usize = 1_000_000;
 
 /// Smart truncation for pipe output - like head+tail combined.
 ///
-/// Shows the first N and last M lines, with optional grep-style pattern matching
+/// Shows the first N and last M lines of stdin, with optional pattern matching
 /// to extract relevant lines from the middle.
 #[derive(Parser, Debug)]
 #[command(name = "trunc", version, about, after_help = AFTER_HELP)]
@@ -80,7 +80,7 @@ struct Args {
     )]
     width: usize,
 
-    /// Regex pattern to search for in the middle section
+    /// Regex to search for in the middle section, in Rust syntax: `a|b` for either, `(?i)` to ignore case. Never a file: input is read only from stdin
     pattern: Option<String>,
 }
 

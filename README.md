@@ -1,6 +1,6 @@
 # trunc
 
-Smart truncation for pipe output. Like `head` + `tail` with optional grep-style pattern matching.
+Smart truncation for pipe output. Like `head` + `tail` with optional pattern matching.
 
 **Site:** https://trunc.maxeonyx.com
 
@@ -69,6 +69,7 @@ Show matches from the middle with context:
 
 ```bash
 some-command | trunc "error"
+some-command | trunc "(?i)error|warning"  # Rust regex syntax, not grep's
 ```
 
 Output:

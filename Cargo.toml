@@ -1,8 +1,8 @@
 [package]
 name = "trunc"
-version = "0.4.15"
+version = "0.4.16"
 edition = "2021"
-description = "Smart truncation for pipe output - like head+tail with grep-style pattern matching"
+description = "Smart truncation for pipe output - like head+tail with optional pattern matching"
 license = "MIT"
 repository = "https://github.com/maxeonyx/trunc"
 keywords = ["cli", "head", "tail", "truncate", "pipe"]

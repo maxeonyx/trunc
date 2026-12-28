@@ -19,7 +19,7 @@ chmod +x ~/.local/bin/trunc
 ```bash
 some-command | trunc              # First 30 + last 30 lines
 some-command | trunc -f 5 -l 5   # Custom counts
-some-command | trunc "error"     # Pattern mode
+some-command | trunc "error"     # Pattern mode (Rust regex: `a|b` for either)
 ```
 
 If the pipeline is interrupted with `SIGINT` or `SIGTERM`, `trunc` flushes its buffered tail before exiting so the most recent lines are still visible.
