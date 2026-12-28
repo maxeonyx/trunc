@@ -113,7 +113,7 @@ There is no crates.io publishing step.
 trunc [OPTIONS] [PATTERN]
 
 Arguments:
-  [PATTERN]  Regex pattern to search for in the middle section
+  [PATTERN]  Regex to search for in the middle section, in Rust syntax: `a|b` for either, `(?i)` to ignore case. Never a file: input is read only from stdin
 
 Options:
   -f, --first <N>     Number of lines to show from start (default: 30)
