@@ -54,10 +54,6 @@ fn published_defaults_follow_cli_help() {
         "site defaults must match trunc --help"
     );
     assert!(
-        site.contains(&format!("# First {first} + last {last} lines")),
-        "the skill embedded in the site must match trunc --help"
-    );
-    assert!(
         skill.contains(&format!("# First {first} + last {last} lines")),
         "the downloadable skill must match trunc --help"
     );
@@ -112,5 +108,36 @@ fn site_demo_uses_a_counted_marker() {
     assert!(
         !site.contains("[... truncated ...]") && site.contains("lines truncated ...]"),
         "the site demo must use the current counted-marker format"
+    );
+}
+
+/// The demo that opens the site is a real run: the shown command, run here on
+/// this repository's own history, which a tag holds still. What it shows,
+/// a match from the middle, is what `pattern_mode_shows_context_around_match`
+/// in `e2e.rs` checks.
+#[test]
+fn site_opens_with_a_match_from_the_middle() {
+    let command = "git log --format=%s v0.4.16 | trunc -f 3 -l 3 -C 1 'install URL'";
+    let trunc = assert_cmd::cargo::cargo_bin("trunc");
+    let directory = trunc.parent().expect("trunc should be in a directory");
+    let path = std::env::var("PATH").expect("PATH should exist");
+    let output = Command::new("sh")
+        .args(["-c", command])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .env("PATH", format!("{}:{path}", directory.display()))
+        .output()
+        .expect("the demo should run");
+    // The shell reports only trunc's exit code, so git's failure shows here.
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert!(output.status.success(), "{output:?}");
+    let shown = String::from_utf8(output.stdout).expect("output should be UTF-8");
+    let shown = shown.trim_end().replace('&', "&amp;").replace('<', "&lt;");
+
+    let demo = format!("<pre><span class=\"cmd\">$ {command}</span>\n{shown}</pre>");
+    let site = repository_file("docs/index.html");
+    let first_block = site.find("<pre").map_or("", |start| &site[start..]);
+    assert!(
+        first_block.starts_with(&demo),
+        "the first code block in docs/index.html must be this real run:\n{demo}"
     );
 }
