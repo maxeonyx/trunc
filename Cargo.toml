@@ -1,6 +1,6 @@
 [package]
 name = "trunc"
-version = "0.4.16"
+version = "0.4.17"
 edition = "2021"
 description = "Smart truncation for pipe output - like head+tail with optional pattern matching"
 license = "MIT"
